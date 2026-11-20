@@ -12,8 +12,12 @@
 use quote::ToTokens;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const NAMESPACE: &str = env!("WASMTIME_NATIVE_NAMESPACE");
 
 fn version(value: impl std::fmt::Display) -> String {
+    if !NAMESPACE.is_empty() {
+        return format!("{value}_{NAMESPACE}");
+    }
     let version: String = VERSION
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
