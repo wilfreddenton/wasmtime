@@ -1,6 +1,7 @@
 use super::{BUDGET, instantiate};
 use crate::component_model::config;
-use std::collections::HashMap;
+use indexmap::IndexMap;
+use std::collections::{BTreeMap, HashMap};
 use wasmtime::component::{
     Component, ComponentType, Lift, Linker, Lower, ResourceAny, Val, WasmList,
 };
@@ -291,21 +292,33 @@ fn map_contents_have_equal_structural_cost() -> Result<()> {
         "(map u32 u32)",
         r"\10\00\00\00\02\00\00\00\00\00\00\00\00\00\00\00\01\00\00\00\02\00\00\00\03\00\00\00\04\00\00\00",
     );
-    for dynamic in [false, true] {
+    for mode in 0..4 {
         let engine = engine(Some(PRICES))?;
         let (mut store, instance) = instantiate(&engine, &wat)?;
-        if dynamic {
+        if mode == 0 {
             instance.get_func(&mut store, "run").unwrap().call(
                 &mut store,
                 &[],
                 &mut [Val::Bool(false)],
             )?;
-        } else {
+        } else if mode == 1 {
             let result = instance
                 .get_typed_func::<(), (HashMap<u32, u32>,)>(&mut store, "run")?
                 .call(&mut store, ())?
                 .0;
             assert_eq!(result, HashMap::from([(1, 2), (3, 4)]));
+        } else if mode == 2 {
+            let result = instance
+                .get_typed_func::<(), (BTreeMap<u32, u32>,)>(&mut store, "run")?
+                .call(&mut store, ())?
+                .0;
+            assert_eq!(result, BTreeMap::from([(1, 2), (3, 4)]));
+        } else {
+            let result = instance
+                .get_typed_func::<(), (IndexMap<u32, u32>,)>(&mut store, "run")?
+                .call(&mut store, ())?
+                .0;
+            assert_eq!(result, IndexMap::from([(1, 2), (3, 4)]));
         }
         assert_eq!(BUDGET - store.get_fuel()?, 2 + 6 * 3);
     }

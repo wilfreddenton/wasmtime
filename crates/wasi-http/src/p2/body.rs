@@ -422,7 +422,12 @@ impl HostOutgoingBody {
                                         Poll::Ready(Some(Err(Error::HttpProtocolError)))
                                     }
                                 },
-                                Poll::Ready(Err(RecvError { .. })) => Poll::Ready(None),
+                                // The sender was dropped without a result, e.g. because the guest
+                                // trapped or the store was dropped. Treat this as an incomplete
+                                // body.
+                                Poll::Ready(Err(RecvError { .. })) => {
+                                    Poll::Ready(Some(Err(Error::HttpProtocolError)))
+                                }
                             }
                         } else {
                             Poll::Ready(None)
@@ -572,6 +577,13 @@ impl BodyWriteStream {
 #[async_trait::async_trait]
 impl OutputStream for BodyWriteStream {
     fn write(&mut self, bytes: Bytes) -> Result<(), StreamError> {
+        if bytes.is_empty() {
+            return if self.writer.is_closed() {
+                Err(StreamError::Closed)
+            } else {
+                Ok(())
+            };
+        }
         let len = bytes.len();
         if len > self.write_budget {
             return Err(StreamError::Trap(format_err!("write exceeded budget")));

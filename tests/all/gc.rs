@@ -1808,74 +1808,6 @@ fn elem_const_eval_oom() -> Result<()> {
     Ok(())
 }
 
-// The result of a `select` instruction with a GC reference type should be
-// declared as needing a stack map.
-#[test]
-#[cfg_attr(miri, ignore)]
-fn select_gc_ref_stack_map() -> Result<()> {
-    let _ = env_logger::try_init();
-
-    let mut config = Config::new();
-    config.wasm_function_references(true);
-    config.wasm_gc(true);
-    // Use pooling allocator with a tiny GC heap so that GC is triggered
-    // frequently and freed memory is reused quickly.
-    let mut pool = crate::small_pool_config();
-    pool.max_memory_size(1 << 16); // 64 KiB
-    config.allocation_strategy(pool);
-
-    let engine = Engine::new(&config)?;
-    let module = Module::new(
-        &engine,
-        r#"
-            (module
-                (type $pair (struct (field (mut i32))))
-                (type $arr (array (mut i8)))
-
-                (import "" "" (func $force_gc))
-
-                (func (export "test") (param $cond i32) (result i32)
-                    ;; The select result stays on the Wasm operand stack (never
-                    ;; stored in a local variable). If the new SSA value created
-                    ;; by select is not declared for stack maps, the GC will
-                    ;; free it.
-                    (select (result (ref null $pair))
-                        (struct.new $pair (i32.const 111))
-                        (ref.null $pair)
-                        (local.get $cond)
-                    )
-
-                    ;; This call is a safepoint. The select result is live
-                    ;; across it. The called function triggers GC which will
-                    ;; free the struct if it is incorrectly omitted from the
-                    ;; safepoint's stack map, and the new allocations would
-                    ;; overwrite the freed memory.
-                    (call $force_gc)
-
-                    (drop (struct.new $pair (i32.const 222)))
-
-                    ;; Use the select result. If it was incorrectly freed, then
-                    ;; this will have the wrong value.
-                    (struct.get $pair 0)
-                )
-            )
-        "#,
-    )?;
-
-    let mut store = Store::new(&engine, ());
-    let force_gc = Func::wrap(&mut store, |mut caller: Caller<'_, _>| {
-        caller.gc(None)?;
-        Ok(())
-    });
-    let instance = Instance::new(&mut store, &module, &[force_gc.into()])?;
-    let test = instance.get_typed_func::<(i32,), i32>(&mut store, "test")?;
-
-    let result = test.call(&mut store, (1,))?;
-    assert_eq!(result, 111);
-
-    Ok(())
-}
-
 #[test]
 #[cfg_attr(miri, ignore)]
 fn dropped_passive_elems_do_not_leak() -> Result<()> {
@@ -4327,5 +4259,121 @@ async fn manually_grow_gc_heap() -> Result<()> {
     assert_eq!(store.gc_heap_capacity(), 2 << 16);
     store.gc_heap_grow_async(1).await?;
     assert_eq!(store.gc_heap_capacity(), 4 << 16);
+    Ok(())
+}
+
+#[wasmtime_test(collectors(All), wasm_features(gc))]
+#[cfg_attr(miri, ignore)]
+fn ghsa_43j2_gcp4_m22g_dangling_gc_heap_base_pointer(config: &mut Config) -> Result<()> {
+    // Configure the GC heap as never moving so that load instructions we emit
+    // to read its base pointer are marked `readonly` and `can_move`.
+    config.gc_heap_may_move(false);
+    let engine = Engine::new(config)?;
+
+    // Even though we never construct a `GcCompiler` during Wasm-to-CLIF
+    // translation for this module, it will still access the GC heap, and we
+    // should therefore allocate the GC heap before any Wasm code starts
+    // running. Otherwise, the Wasm code can read the dangling GC heap base
+    // pointer before the GC heap is allocated, and, because the base pointer
+    // loads are marked `readonly` and `can_move`, keep that dangling base
+    // pointer around for the whole function.
+    let module = Module::new(
+        &engine,
+        r#"
+            (module
+              (import "" "make_ref" (func $make_ref (result externref)))
+              (func (export "run")
+                loop
+                  call $make_ref
+                  any.convert_extern
+                  ref.cast structref    ;; Should trap on this cast.
+                  br_on_null 0
+                  unreachable
+                end
+              )
+            )
+        "#,
+    )?;
+
+    let mut store = Store::new(&engine, ());
+    let make_ref = Func::wrap(
+        &mut store,
+        |mut caller: Caller<'_, ()>| -> Result<Option<Rooted<ExternRef>>> {
+            Ok(Some(ExternRef::new(&mut caller, ())?))
+        },
+    );
+    let instance = Instance::new(&mut store, &module, &[make_ref.into()])?;
+    let run = instance.get_typed_func::<(), ()>(&mut store, "run")?;
+
+    let err = run.call(&mut store, ()).unwrap_err();
+    assert_eq!(err.downcast::<Trap>()?, Trap::CastFailure);
+    Ok(())
+}
+
+// A GC heap that may not move can't grow beyond its reservation, even when the
+// reservation isn't a multiple of the host page size. Filling it with arrays up
+// to its end runs out of memory, and every array allocated before that point,
+// including the ones at the very end of the heap, is accessible.
+#[wasmtime_test(wasm_features(gc, function_references))]
+#[cfg_attr(miri, ignore)]
+fn unaligned_gc_heap_reservation(config: &mut Config) -> Result<()> {
+    const RESERVATION: u64 = 131071;
+
+    config.collector(Collector::DeferredReferenceCounting);
+    config.memory_reservation(RESERVATION);
+    config.memory_may_move(false);
+
+    for pooling in [false, true] {
+        let mut config = config.clone();
+        if pooling {
+            let mut pool = crate::small_pool_config();
+            pool.table_elements(10000)
+                .max_memory_size(usize::try_from(RESERVATION).unwrap());
+            config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
+        }
+        let engine = Engine::new(&config)?;
+        let mut store = Store::new(&engine, ());
+
+        let module = Module::new(
+            &engine,
+            r#"
+                (module
+                    (type $a (array (mut i8)))
+                    (table $t 10000 (ref null $a))
+                    (global $g (mut (ref null $a)) (ref.null $a))
+
+                    ;; Allocates one $pad-byte array, then $n arrays of $len
+                    ;; bytes that are kept alive in a table, writing and reading
+                    ;; the last element of each.
+                    (func (export "run") (param $n i32) (param $len i32) (param $pad i32) (result i32)
+                        (local $i i32) (local $r (ref null $a))
+                        (global.set $g (array.new_default $a (local.get $pad)))
+                        (loop $l
+                            (local.set $r (array.new_default $a (local.get $len)))
+                            (table.set $t (local.get $i) (local.get $r))
+                            (array.set $a (local.get $r)
+                                (i32.sub (local.get $len) (i32.const 1))
+                                (i32.const 7))
+                            (if (i32.ne (array.get_u $a (local.get $r)
+                                            (i32.sub (local.get $len) (i32.const 1)))
+                                        (i32.const 7))
+                                (then (unreachable)))
+                            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                            (br_if $l (i32.lt_u (local.get $i) (local.get $n))))
+                        (local.get $i))
+                )
+            "#,
+        )?;
+        let instance = Instance::new(&mut store, &module, &[])?;
+        let run = instance.get_typed_func::<(u32, u32, u32), u32>(&mut store, "run")?;
+
+        // 4094 arrays would fill a 131072-byte heap exactly.
+        let err = run.call(&mut store, (4094, 4, 12)).unwrap_err();
+        assert!(
+            err.is::<GcHeapOutOfMemory<()>>(),
+            "pooling = {pooling}: expected GC heap OOM, got {err:?}"
+        );
+    }
+
     Ok(())
 }

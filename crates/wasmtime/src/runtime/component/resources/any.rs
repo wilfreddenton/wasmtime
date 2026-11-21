@@ -16,7 +16,7 @@ use crate::component::resources::{HostResourceIndex, HostResourceTables};
 use crate::component::{ComponentType, Lift, Lower, Resource, ResourceDynamic, ResourceType};
 use crate::prelude::*;
 use crate::runtime::vm::{UncaughtException, ValRaw};
-use crate::{AsContextMut, StoreContextMut, Trap};
+use crate::{AsContextMut, StoreContextMut};
 use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 use wasmtime_environ::component::{CanonicalAbiInfo, InterfaceType};
@@ -304,6 +304,18 @@ impl ResourceAny {
     #[cfg(feature = "async")]
     pub async fn resource_drop_async(self, mut store: impl AsContextMut<Data: Send>) -> Result<()> {
         let mut store = store.as_context_mut();
+
+        // Use the event loop if concurrency support is enabled to handle thread
+        // switches, for example, if wasm is run.
+        #[cfg(feature = "component-model-async")]
+        if store.0.concurrency_support() {
+            return store
+                .run_concurrent_trap_on_idle(async |store| {
+                    self.resource_drop_concurrent(store).await
+                })
+                .await?;
+        }
+
         store
             .on_fiber(|store| self.resource_drop_impl(store))
             .await?
@@ -365,10 +377,6 @@ impl ResourceAny {
 
             _ => unreachable!(),
         };
-
-        if slot.instance.is_some() && !store.0.may_enter() {
-            bail!(Trap::CannotEnterComponent);
-        }
 
         let dtor = match slot.dtor {
             Some(dtor) => dtor.as_non_null(),

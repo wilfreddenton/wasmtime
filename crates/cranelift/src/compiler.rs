@@ -870,6 +870,10 @@ impl wasmtime_environ::Compiler for Compiler {
         self.isa.is_branch_protection_enabled()
     }
 
+    fn supports_wasm_simd(&self) -> bool {
+        self.isa.supports_vector_load_store(ir::types::I8X16)
+    }
+
     fn component_compiler(&self) -> &dyn wasmtime_environ::component::ComponentCompiler {
         self
     }
@@ -1627,6 +1631,17 @@ impl Compiler {
                 &mut builder.cursor(),
                 vm_store_ctx,
                 forced,
+            );
+
+            // Likewise, those frames held the only record of where their
+            // lazy lends started. Those lends never touched a `lend_count`, so
+            // discarding them all is exactly what unwinding the frames' exits
+            // would have done.
+            let zero = builder.ins().iconst(pointer_type, 0);
+            alias_regions.vm_store_context().lazy_lenders_len().store(
+                &mut builder.cursor(),
+                vm_store_ctx,
+                zero,
             );
         }
         let false_return = builder.ins().iconst(ir::types::I8, 0);

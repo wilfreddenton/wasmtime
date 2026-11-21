@@ -17,11 +17,7 @@ use crate::memory::MemoryCreator;
 #[cfg(feature = "runtime")]
 use crate::profiling_agent::{self, ProfilingAgent};
 #[cfg(feature = "runtime")]
-use crate::runtime::vm::{
-    GcRuntime, InstanceAllocator, OnDemandInstanceAllocator, RuntimeMemoryCreator,
-};
-#[cfg(feature = "runtime")]
-use crate::trampoline::MemoryCreatorProxy;
+use crate::runtime::vm::{GcRuntime, InstanceAllocator, OnDemandInstanceAllocator};
 
 #[cfg(feature = "async")]
 use crate::stack::{StackCreator, StackCreatorProxy};
@@ -210,7 +206,7 @@ pub struct Config {
     #[cfg(feature = "cache")]
     pub(crate) cache: Option<Cache>,
     #[cfg(feature = "runtime")]
-    pub(crate) mem_creator: Option<Arc<dyn RuntimeMemoryCreator>>,
+    pub(crate) mem_creator: Option<Arc<dyn MemoryCreator>>,
     #[cfg(feature = "runtime")]
     pub(crate) custom_code_memory: Option<Arc<dyn CustomCodeMemory>>,
     pub(crate) allocation_strategy: InstanceAllocationStrategy,
@@ -353,7 +349,11 @@ impl Config {
             wmemcheck: false,
             #[cfg(feature = "coredump")]
             coredump_on_trap: false,
-            macos_use_mach_ports: !cfg!(miri),
+            // Disable mach ports on miri since it doesn't emulate those APIs,
+            // and additionally disable it with ASAN by default because
+            // otherwise mach ports routes around signal handlers installed by
+            // ASAN.
+            macos_use_mach_ports: !cfg!(miri) && !cfg!(asan),
             #[cfg(feature = "std")]
             detect_host_feature: Some(detect_host_feature),
             #[cfg(not(feature = "std"))]
@@ -681,9 +681,20 @@ impl Config {
     /// you'll have to be sure to pour some fuel into [`Store`] before
     /// executing some code.
     ///
+    /// Fuel accounting is not precise when WebAssembly traps. Each call is
+    /// still bounded by the fuel in the [`Store`], but the amount of fuel
+    /// listed as being consumed when WebAssembly traps may not accurately
+    /// reflect the exact amount that was consumed. This tradeoff enables
+    /// Wasmtime to optimize fuel-consumption primarily while still ensuring
+    /// that non-trapping code is always bounded. Embedders which need precise
+    /// fuel consumption metrics should not reuse a [`Store`] after a trap and
+    /// should not rely on the precise value of [`Store::get_fuel`] in the event
+    /// of a trap.
+    ///
     /// By default this option is `false`.
     ///
     /// [`Store`]: crate::Store
+    /// [`Store::get_fuel`]: crate::Store::get_fuel
     pub fn consume_fuel(&mut self, enable: bool) -> &mut Self {
         self.tunables.consume_fuel = Some(enable);
         self
@@ -1186,6 +1197,11 @@ impl Config {
     /// On x86_64 platforms the base CPU feature requirement for SIMD
     /// is SSE2 for the Cranelift compiler and AVX for the Winch compiler.
     ///
+    /// On riscv64 the Cranelift compiler requires the `has_v` (or
+    /// `has_zvl128b`) setting for SIMD, which is not detected when
+    /// [`Config::target`] is used. Without it creating an [`Engine`] fails
+    /// unless this option and [`Config::wasm_relaxed_simd`] are disabled.
+    ///
     /// This is `true` by default.
     ///
     /// [proposal]: https://github.com/webassembly/simd
@@ -1213,6 +1229,10 @@ impl Config {
     /// the [`Config::relaxed_simd_deterministic`] option which will force
     /// deterministic behavior across all platforms, as classified by the
     /// specification, at the cost of performance.
+    ///
+    /// On riscv64 the Cranelift compiler requires the `has_v` (or
+    /// `has_zvl128b`) setting for relaxed SIMD. Without it creating an
+    /// [`Engine`] fails unless this option is disabled.
     ///
     /// This is `true` by default.
     ///
@@ -1441,8 +1461,11 @@ impl Config {
 
     /// Configures whether the component model map type is enabled or not.
     ///
-    /// This is part of the component model specification and enables the
-    /// `map<k, v>` type in WIT and the component binary format.
+    /// This corresponds to the 🗺️ emoji in the component model specification
+    /// and enables the `map<k, v>` type in WIT and the component binary
+    /// format.
+    ///
+    /// This is `false` by default.
     #[cfg(feature = "component-model")]
     pub fn wasm_component_model_map(&mut self, enable: bool) -> &mut Self {
         self.wasm_features(WasmFeatures::CM_MAP, enable);
@@ -1471,6 +1494,9 @@ impl Config {
         self
     }
 
+    /// Configures whether the component model `(implements "...")` and
+    /// `(external-id "...")` name annotations are enabled.
+    ///
     /// This corresponds to the 🏷️ emoji in the component model specification.
     ///
     /// Please note that Wasmtime's support for this feature is a work in
@@ -1802,7 +1828,7 @@ impl Config {
     /// creating instance linear memories for the on-demand instance allocation strategy.
     #[cfg(feature = "runtime")]
     pub fn with_host_memory(&mut self, mem_creator: Arc<dyn MemoryCreator>) -> &mut Self {
-        self.mem_creator = Some(Arc::new(MemoryCreatorProxy(mem_creator)));
+        self.mem_creator = Some(mem_creator);
         self
     }
 
@@ -2777,6 +2803,10 @@ impl Config {
             bail!("exceptions support requires garbage collection (GC) to be enabled in the build");
         }
 
+        if !cfg!(feature = "threads") && features.threads() {
+            bail!("support for threads was disabled at compile time")
+        }
+
         match &self.rr_config {
             #[cfg(feature = "rr")]
             RRConfig::Recording | RRConfig::Replaying => {
@@ -2790,7 +2820,8 @@ impl Config {
         // Stack switching is emitted inline in compiled Wasm. In
         // ASan-enabled builds the compiler must arrange the
         // corresponding fiber switch handshake around every such
-        // instruction.
+        // instruction. This defaults to how Wasmtime itself was built
+        // but can be overridden with `Config::asan_compatible_code`.
         tunables.asan_stack_switching = cfg!(asan);
 
         // By default this is enabled with the Cargo feature, and if the feature
@@ -3257,7 +3288,24 @@ impl Config {
 
         compiler.wmemcheck(self.compiler_config_mut().wmemcheck);
 
-        Ok((self, compiler.build()?))
+        let compiler = compiler.build()?;
+
+        // SIMD support can depend on ISA flags, such as `has_v` on riscv64,
+        // which aren't known until now, so it's checked here and not in
+        // `compiler_panicking_wasm_features`.
+        if !compiler.supports_wasm_simd() {
+            let simd = WasmFeatures::SIMD | WasmFeatures::RELAXED_SIMD;
+            if let Some((name, _)) = (features & simd).iter_names().next() {
+                bail!(
+                    "the wasm_{} feature is not supported on this compiler \
+                     configuration, enable the target's vector extension or \
+                     disable both simd and relaxed-simd",
+                    name.to_lowercase()
+                );
+            }
+        }
+
+        Ok((self, compiler))
     }
 
     /// Internal setting for whether adapter modules for components will have
@@ -3542,6 +3590,36 @@ impl Config {
     /// [`StreamReader`]: crate::component::StreamReader
     pub fn concurrency_support(&mut self, enable: bool) -> &mut Self {
         self.tunables.concurrency_support = Some(enable);
+        self
+    }
+
+    /// Configures whether compiled code is compatible with a Wasmtime runtime
+    /// built with AddressSanitizer (ASan) enabled.
+    ///
+    /// Some code Wasmtime generates must cooperate with ASan's bookkeeping
+    /// when it runs inside an ASan-instrumented host. For example,
+    /// stack-switching instructions must tell ASan about every switch between
+    /// stacks. When this option is enabled the generated code includes those
+    /// hooks. A runtime built without ASan treats them as no-ops.
+    ///
+    /// This option is part of a compiled artifact's compatibility key.
+    /// Artifacts produced by [`Module::serialize`] or
+    /// [`Component::serialize`] can only be deserialized by an [`Engine`]
+    /// with the same setting. Code compiled without this option must not run
+    /// in an ASan-enabled runtime.
+    ///
+    /// This option is useful when compiling code outside of ASan, for
+    /// example with `Engine::precompile_module`, that will later run in a
+    /// Wasmtime built with `-Zsanitizer=address`.
+    ///
+    /// This option defaults to `true` if Wasmtime itself was built with ASan
+    /// and `false` otherwise.
+    ///
+    /// [`Engine`]: crate::Engine
+    /// [`Module::serialize`]: crate::Module::serialize
+    /// [`Component::serialize`]: crate::component::Component::serialize
+    pub fn asan_compatible_code(&mut self, enable: bool) -> &mut Self {
+        self.tunables.asan_stack_switching = Some(enable);
         self
     }
 
@@ -5196,6 +5274,11 @@ impl Engine {
     /// Returns the configured [`Config::concurrency_support`] value.
     pub fn get_concurrency_support(&self) -> bool {
         self.tunables().concurrency_support
+    }
+
+    /// Returns the configured [`Config::asan_compatible_code`] value.
+    pub fn get_asan_compatible_code(&self) -> bool {
+        self.tunables().asan_stack_switching
     }
 
     /// Returns the configured [`Config::epoch_interruption`] value.

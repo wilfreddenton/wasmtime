@@ -1,4 +1,3 @@
-use crate::StoreContextMut;
 #[cfg(feature = "component-model-async")]
 use crate::component::concurrent::ConcurrentState;
 use crate::component::lifting_weights::LiftingWeights;
@@ -12,8 +11,8 @@ use crate::runtime::vm::component::{
 };
 use crate::runtime::vm::{UncaughtException, VMFuncRef};
 use crate::store::{StoreFuel, StoreId, StoreOpaque};
+use crate::{StoreContextMut, Trap};
 use alloc::sync::Arc;
-use core::fmt;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use wasmtime_environ::component::{
@@ -395,6 +394,16 @@ impl<'a> LiftContext<'a> {
         let store_id = store.id();
         let hostcall_fuel = store.hostcall_fuel_enabled().then(|| store.hostcall_fuel());
         let current_scope = store.current_scope()?;
+
+        // Computing the scope forces any deferred thread, so host lifts never
+        // record lazy lends and always see a complete `lend_count`.
+        debug_assert!(
+            !store
+                .vm_store_context_mut()
+                .current_thread_mut()
+                .is_deferred()
+        );
+
         // SAFETY: guest linear memory is disjoint from the component state and
         // fuel counters borrowed below. The context retains the Store borrow
         // and cannot execute guest code or grow the borrowed memory.
@@ -467,15 +476,10 @@ impl<'a> LiftContext<'a> {
     #[cfg(feature = "component-model-async")]
     pub(crate) fn concurrent_state_and_instance_mut(
         &mut self,
-    ) -> (
-        &mut ConcurrentState,
-        Pin<&mut ComponentInstance>,
-        &mut HandleCounter,
-    ) {
+    ) -> (&mut ConcurrentState, Pin<&mut ComponentInstance>) {
         (
             self.task_state.concurrent_state_mut(),
             self.instance.as_mut(),
-            self.handle_counter,
         )
     }
 
@@ -581,23 +585,8 @@ impl<'a> LiftContext<'a> {
             *remaining = len
                 .checked_mul(size)
                 .and_then(|amount| remaining.checked_sub(amount))
-                .ok_or(HostcallFuelExhausted)?;
+                .ok_or(Trap::HostcallFuelExhausted)?;
         }
         Ok(())
     }
 }
-
-#[derive(Debug)]
-struct HostcallFuelExhausted;
-
-impl fmt::Display for HostcallFuelExhausted {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "too much data is being copied between the host and the guest: \
-             fuel allocated for hostcalls has been exhausted"
-        )
-    }
-}
-
-impl core::error::Error for HostcallFuelExhausted {}

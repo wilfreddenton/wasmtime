@@ -52,6 +52,7 @@
 
 use self::error_contexts::GlobalErrorContextRefCount;
 use crate::component::func::{Func, call_post_return};
+use crate::component::store::ComponentInstanceId;
 use crate::component::{
     HasData, HasSelf, Instance, Resource, ResourceTable, ResourceTableError, RuntimeInstance,
 };
@@ -88,6 +89,7 @@ use core::task::{Context, Poll, Waker};
 use futures::channel::oneshot;
 use futures::stream::{FuturesUnordered, StreamExt};
 use futures_and_streams::{FlatAbi, ReturnCode, TransmitHandle, TransmitIndex};
+use smallvec::SmallVec;
 use table::{TableDebug, TableId};
 use wasmtime_environ::component::{
     CanonicalAbiInfo, CanonicalOptions, CanonicalOptionsDataModel, MAX_FLAT_PARAMS,
@@ -786,20 +788,30 @@ impl GuestCall {
     /// A call will not be ready to run if either:
     ///
     /// - the (sub-)component instance to be called has already been entered and
-    /// cannot be reentered until an in-progress call completes
+    ///   cannot be reentered until an in-progress call completes, and the task
+    ///   requires the exclusive lock
     ///
     /// - the call is for a not-yet started task and the (sub-)component
-    /// instance to be called has backpressure enabled
+    ///   instance to be called has backpressure enabled
     fn is_ready(&self, store: &mut StoreOpaque) -> Result<bool> {
         let task = store.concurrent_state_mut()?.get_mut(self.thread.task)?;
         let async_typed = task.async_typed;
+        let async_lifted = task.async_lifted;
+        let has_callback = task.callback.is_some();
         let instance = task.instance;
         let state = store.instance_state(instance).concurrent_state();
 
         let ready = match &self.kind {
             GuestCallKind::DeliverEvent { .. } => !state.do_not_enter,
             GuestCallKind::StartImplicit(_) => {
-                !async_typed || !(state.do_not_enter || state.backpressure > 0)
+                if async_typed {
+                    // Sync- and callback-lifted exports need the instance's
+                    // exclusive lock to start, but stackful ones don't.
+                    let needs_exclusive = !async_lifted || has_callback;
+                    !((needs_exclusive && state.do_not_enter) || state.backpressure > 0)
+                } else {
+                    true
+                }
             }
             GuestCallKind::StartExplicit(_) => true,
         };
@@ -1303,13 +1315,7 @@ impl<T> StoreContextMut<'_, T> {
         trap_on_idle: bool,
     ) -> Result<R> {
         debug_assert!(self.0.concurrency_support());
-        let already_running = self
-            .0
-            .concurrent_state_mut_already_forced_current_thread()
-            .event_loop_running;
-        if already_running {
-            bail!("Recursive `StoreContextMut::run_concurrent` calls not supported")
-        }
+        self.0.check_event_loop_not_running()?;
         let token = StoreToken::new(self.as_context_mut());
 
         struct Dropper<'a, T: 'static, V> {
@@ -1429,7 +1435,7 @@ impl<T> StoreContextMut<'_, T> {
                 // unwound. Note that this is checked after polling `future`
                 // above so that it can observe the original error, e.g. a
                 // trap delivered over a oneshot channel by a work item.
-                if reset.store.0.trapped() {
+                if reset.store.0.component_trapped() {
                     return Poll::Ready(Err(Trap::CannotEnterComponent.into()));
                 }
 
@@ -1780,6 +1786,8 @@ impl<T> StoreContextMut<'_, T> {
         instance: ModuleInstance,
         callee: Option<RuntimeInstance>,
     ) -> Result<ModuleInstance> {
+        // See `Func::call_async` for why this is checked up front.
+        self.0.check_event_loop_not_running()?;
         let (tx, rx) = oneshot::channel();
         let token = StoreToken::new(self.as_context_mut());
         self.0.queue_task(move |store| {
@@ -1807,6 +1815,16 @@ impl<T> StoreContextMut<'_, T> {
 pub type EnteredHostTask = Option<QualifiedThreadId>;
 
 impl StoreOpaque {
+    pub(crate) fn check_event_loop_not_running(&mut self) -> Result<()> {
+        if self
+            .concurrent_state_mut_already_forced_current_thread()
+            .event_loop_running
+        {
+            bail!("Recursive `StoreContextMut::run_concurrent` calls not supported")
+        }
+        Ok(())
+    }
+
     /// Returns the currently-running thread, promoting any deferred lazy guest
     /// thread into a fully-materialized `CurrentThread`. Deferred [`HostTask`]s
     /// are not materialized.
@@ -1852,7 +1870,7 @@ impl StoreOpaque {
 
         // Collect the deferred frames pushed inline by fused adapters, walking
         // the `parent` chain from innermost to the base.
-        let mut frames = Vec::new();
+        let mut frames = SmallVec::<[_; 8]>::new();
         let mut cur = *self.vm_store_context_mut().current_thread_mut();
         while let Some(ptr) = cur.as_deferred() {
             // SAFETY: `ptr` points at a `VMDeferredThread` living in a fused
@@ -1864,6 +1882,7 @@ impl StoreOpaque {
                 deferred.callee_async != 0,
                 deferred.callee_instance,
                 deferred.saved_context,
+                deferred.lazy_lenders_start,
             ));
             cur = deferred.parent;
         }
@@ -1880,7 +1899,24 @@ impl StoreOpaque {
         // Replay the deferred `enter_guest_sync_call`s outermost-first so that
         // the resulting `ConcurrentState` matches what the non-deferred path
         // would have otherwise produced.
-        for (callee_async, callee_instance, saved_context) in frames.into_iter().rev() {
+        //
+        // A frame's own lazy lends run from its start to that of the frame
+        // pushed after it, or to the end of the buffer for the innermost.
+        let lazy_lenders_end = *self.vm_store_context_mut().lazy_lenders_len_mut();
+        frames.reverse();
+        let lazy_lenders_base = match frames.first() {
+            Some((_, _, _, start)) => *start,
+            None => bail_bug!("forcing a deferred thread with no deferred frames"),
+        };
+        let lazy_lender_ends = frames
+            .iter()
+            .skip(1)
+            .map(|(_, _, _, start)| *start)
+            .chain([lazy_lenders_end])
+            .collect::<SmallVec<[_; 8]>>();
+        for ((callee_async, callee_instance, saved_context, start), lenders_end) in
+            frames.into_iter().zip(lazy_lender_ends)
+        {
             // Restore the caller's context slots so that we save the correct
             // values into the caller's thread, exactly as the non-deferred path
             // would have on entry.
@@ -1890,7 +1926,19 @@ impl StoreOpaque {
                 index: RuntimeComponentInstanceIndex::from_u32(callee_instance),
             };
             self.enter_guest_sync_call(callee_async, callee)?;
+
+            // Now that this frame has a real `GuestTask`, promote any lazy
+            // lends it recorded while deferred.
+            self.promote_current_lazy_lends(id, start, lenders_end)?;
         }
+
+        // Every lazy-lend record was promoted, so the length resets back to
+        // where the outermost frame found it.
+        debug_assert_eq!(
+            *self.vm_store_context_mut().lazy_lenders_len_mut(),
+            lazy_lenders_end
+        );
+        *self.vm_store_context_mut().lazy_lenders_len_mut() = lazy_lenders_base;
 
         // Replaying done; restore the current context.
         *self.vm_store_context_mut().component_context_mut() = current_context;
@@ -1898,6 +1946,33 @@ impl StoreOpaque {
         Ok(self
             .concurrent_state_mut_without_forcing_current_thread()
             .unforced_current_thread)
+    }
+
+    /// Promotes the `lazy_lenders` entries in `start..end` into real lends
+    /// owned by the current thread's `CallContext`.
+    ///
+    /// The task's `validate_scope_exit` then undoes them as if they had been
+    /// lent there all along.
+    fn promote_current_lazy_lends(
+        &mut self,
+        id: ComponentInstanceId,
+        start: usize,
+        end: usize,
+    ) -> Result<()> {
+        if start == end {
+            return Ok(());
+        }
+
+        let scope = match self
+            .concurrent_state_mut_without_forcing_current_thread()
+            .unforced_current_thread
+            .guest_task()
+        {
+            Some(task) => Scope::Id(task.rep()),
+            None => bail_bug!("replayed deferred frame is not a guest thread"),
+        };
+        let instance = Instance::from_wasmtime(self, id);
+        self.promote_lazy_lends(instance, scope, start, end)
     }
 
     fn current_guest_thread(&mut self) -> Result<QualifiedThreadId> {
@@ -2156,7 +2231,7 @@ impl StoreOpaque {
     }
 
     /// Same as `instance_state`, but also returns the store's `HandleCounter`
-    /// for inserting into or removing from the instance's handle tables.
+    /// for inserting into the instance's handle tables.
     fn instance_state_and_handle_counter(
         &mut self,
         instance: RuntimeInstance,
@@ -2424,6 +2499,12 @@ impl StoreOpaque {
     fn suspend(&mut self, reason: SuspendReason) -> Result<()> {
         log::trace!("suspend fiber: {reason:?}");
 
+        // We'll panic if we call `Self::with_blocking` when the fiber is being
+        // disposed, so check for that and exit ASAP if appropriate.
+        if !self.fiber_async_state_mut().can_block() {
+            return Err(format_err!("future dropped"));
+        }
+
         let state = self.concurrent_state_mut()?;
 
         // If we're yielding or waiting on behalf of a guest thread, we'll be
@@ -2470,12 +2551,6 @@ impl StoreOpaque {
             bail_bug!("suspend reason unexpectedly already set for store");
         }
         *suspend_reason = Some(reason);
-
-        // We'll panic if we call `Self::with_blocking` when the fiber is being
-        // disposed, so check for that and exit ASAP if appropriate.
-        if !self.fiber_async_state_mut().can_block() {
-            return Err(format_err!("future dropped"));
-        }
 
         // Count this thread as waiting on `waiting_set`, if any, for as long as
         // it's suspended.
@@ -2558,10 +2633,9 @@ impl StoreOpaque {
         let thread_data = state.get_mut(guest_thread.thread)?;
         let sync_call_set = thread_data.sync_call_set;
         if let Some(guest_id) = thread_data.instance_rep {
-            let (state, counter) = self.instance_state_and_handle_counter(runtime_instance);
-            state
+            self.instance_state(runtime_instance)
                 .thread_handle_table()
-                .guest_thread_remove(counter, guest_id)?;
+                .guest_thread_remove(guest_id)?;
         }
         let state = self.concurrent_state_mut()?;
 
@@ -2627,8 +2701,13 @@ impl StoreOpaque {
 
         // Clean up the thread within this task as it's now never going
         // to run.
+        //
+        // Note that `next_switch_item`, if any, belongs to the canceller and
+        // not this thread since this thread never ran, so it's saved and
+        // restored here to prevent `cleanup_thread` from taking it.
         assert_eq!(1, task.threads.len());
         let thread = *task.threads.iter().next().unwrap();
+        let next_switch_item = concurrent_state.save_next_switch_item()?;
         self.cleanup_thread(
             QualifiedThreadId {
                 task: guest_task,
@@ -2636,6 +2715,8 @@ impl StoreOpaque {
             },
             caller_instance,
         )?;
+        self.concurrent_state_mut()?
+            .restore_next_switch_item(next_switch_item)?;
 
         // Not yet started; cancel and remove from pending
         let pending = &mut self.instance_state(instance).concurrent_state().pending;
@@ -3494,8 +3575,15 @@ impl Instance {
         let guest_thread = store.0.current_guest_thread()?;
         let state = store.0.concurrent_state_mut()?;
 
+        // FIXME(#14950): this in theory should be a `bail_bug!`, but this can
+        // be hit through `Func::call` for example. This isn't great because it
+        // means that `Func::call` is sort of fundamentally incompatible with
+        // component-model-async...
         if !state.event_loop_running {
-            bail_bug!("Instance::start_call called without a running event loop");
+            bail!(
+                "async function started during an original synchronous \
+                 entrypoint; please use an async-style entrypoint instead"
+            );
         }
 
         let callee = SendSyncPtr::new(callee);
@@ -3978,9 +4066,10 @@ impl Instance {
         caller_instance: RuntimeComponentInstanceIndex,
         set: u32,
     ) -> Result<()> {
-        let (state, counter) =
-            store.instance_state_and_handle_counter(self.runtime_instance(caller_instance));
-        let rep = state.handle_table().waitable_set_remove(counter, set)?;
+        let rep = store
+            .instance_state(self.runtime_instance(caller_instance))
+            .handle_table()
+            .waitable_set_remove(set)?;
 
         log::trace!("drop waitable set {rep} (handle {set})");
 
@@ -4041,9 +4130,10 @@ impl Instance {
     ) -> Result<()> {
         self.waitable_join(store, caller_instance, task_id, 0)?;
 
-        let (state, counter) =
-            store.instance_state_and_handle_counter(self.runtime_instance(caller_instance));
-        let (rep, is_host) = state.handle_table().subtask_remove(counter, task_id)?;
+        let (rep, is_host) = store
+            .instance_state(self.runtime_instance(caller_instance))
+            .handle_table()
+            .subtask_remove(task_id)?;
 
         let concurrent_state = store.concurrent_state_mut()?;
         let waitable = if is_host {
@@ -6784,6 +6874,9 @@ pub(crate) fn prepare_call<T, R>(
     + Sync
     + 'static,
 ) -> Result<PreparedCall<R>> {
+    // This check should be redundant, but leave it here so that there is a
+    // clear error when trying to execute wasm in a poisoned store instead of
+    // possibly hitting some other `bail_bug!` because of inconsistent state.
     if !store.0.may_enter() {
         bail!(Trap::CannotEnterComponent);
     }
