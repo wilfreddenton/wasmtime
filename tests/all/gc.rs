@@ -1,9 +1,9 @@
 use super::{async_functions::CountPending, gc_store, ref_types_module};
 use std::num::NonZeroU32;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use wasmtime::*;
 use wasmtime_test_macros::wasmtime_test;
@@ -4376,4 +4376,202 @@ fn unaligned_gc_heap_reservation(config: &mut Config) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn downcast_owned_rooted_does_not_outlive_root() -> Result<()> {
+    let mut store = crate::gc_store()?;
+    let struct_ty = StructType::new(
+        store.engine(),
+        [FieldType::new(Mutability::Const, ValType::I32.into())],
+    )?;
+    let struct_pre = StructRefPre::new(&mut store, struct_ty);
+    let array_ty = ArrayType::new(
+        store.engine(),
+        FieldType::new(Mutability::Const, ValType::I32.into()),
+    );
+    let array_pre = ArrayRefPre::new(&mut store, array_ty);
+
+    let mut scope = RootScope::new(&mut store);
+
+    let s = StructRef::new(&mut scope, &struct_pre, &[Val::I32(42)])?;
+    let a = ArrayRef::new(&mut scope, &array_pre, &Val::I32(36), 1)?;
+    let any_s: OwnedRooted<AnyRef> = s.to_owned_rooted(&mut scope)?.into();
+    let any_a: OwnedRooted<AnyRef> = a.to_owned_rooted(&mut scope)?.into();
+    let eq_s: OwnedRooted<EqRef> = s.to_owned_rooted(&mut scope)?.into();
+    let eq_a: OwnedRooted<EqRef> = a.to_owned_rooted(&mut scope)?.into();
+
+    // Downcasting an `OwnedRooted` directly would produce a `Rooted` that is
+    // not actually a root (it would alias the OwnedRooted root's slot), so it
+    // must fail rather than hand out a reference that can outlive that root.
+    assert!(any_s.as_struct(&scope).is_err());
+    assert!(any_s.unwrap_struct(&scope).is_err());
+    assert!(eq_s.as_struct(&scope).is_err());
+    assert!(eq_s.unwrap_struct(&scope).is_err());
+    assert!(any_a.as_array(&scope).is_err());
+    assert!(any_a.unwrap_array(&scope).is_err());
+    assert!(eq_a.as_array(&scope).is_err());
+    assert!(eq_a.unwrap_array(&scope).is_err());
+
+    // Going through `to_rooted` first creates a real root, which works.
+    let rooted_s = any_s.to_rooted(&mut scope).unwrap_struct(&scope)?;
+    let rooted_a = eq_a.to_rooted(&mut scope).unwrap_array(&scope)?;
+    let rooted_e = any_s.to_rooted(&mut scope).unwrap_eqref(&mut scope)?;
+
+    // Drop the OwnedRooted roots, collect, and create new OwnedRooted roots
+    // that would reuse their slots.
+    drop((any_s, any_a, eq_s, eq_a));
+    scope.as_context_mut().gc(None)?;
+    let mut fillers = vec![];
+    for i in 0..16 {
+        let i31 = AnyRef::from_i31(&mut scope, I31::wrapping_u32(i));
+        fillers.push(i31.to_owned_rooted(&mut scope)?);
+    }
+
+    assert_eq!(rooted_s.field(&mut scope, 0)?.unwrap_i32(), 42);
+    assert_eq!(rooted_a.get(&mut scope, 0)?.unwrap_i32(), 36);
+    assert!(rooted_e.is_struct(&scope)?);
+    rooted_s.to_owned_rooted(&mut scope)?;
+    rooted_a.to_owned_rooted(&mut scope)?;
+    rooted_e.to_owned_rooted(&mut scope)?;
+
+    drop(fillers);
+    Ok(())
+}
+
+/// Instantiates `wat` with each collector and calls its `run` export, which
+/// collects garbage while Wasm frames on some thread's stack hold the only
+/// references to externrefs made with the `make` import.
+///
+/// Checks that none of them were collected by the time `run` returns, and that
+/// all of them are once it has.
+///
+/// `define` defines the module's other imports.
+fn assert_gc_keeps_wasm_stack_roots(
+    wat: &str,
+    define: impl Fn(&mut Linker<()>) -> Result<()>,
+) -> Result<()> {
+    let _ = env_logger::try_init();
+    for collector in [Collector::Copying, Collector::DeferredReferenceCounting] {
+        let mut config = Config::new();
+        config.collector(collector);
+        // A nested call into Wasm keeps the stack limit computed for the
+        // outer one, which was relative to the original thread's stack. Make
+        // it generous enough to disable the limit so the other thread can run Wasm.
+        // Pulley runs Wasm on its own stack, allocated up front with
+        // `max_wasm_stack` bytes, so only do this for native code.
+        if !Engine::default().is_pulley() {
+            config.async_stack_size(usize::MAX);
+            config.max_wasm_stack(usize::MAX / 2);
+        }
+        let engine = Engine::new(&config)?;
+        let module = Module::new(&engine, wat)?;
+
+        let flags = Arc::new(Mutex::new(Vec::<Arc<AtomicBool>>::new()));
+        let mut linker = Linker::new(&engine);
+        linker.func_wrap("", "make", {
+            let flags = flags.clone();
+            move |mut caller: Caller<'_, ()>| {
+                let flag = Arc::new(AtomicBool::new(false));
+                flags.lock().unwrap().push(flag.clone());
+                ExternRef::new(&mut caller, SetFlagOnDrop(flag)).map(Some)
+            }
+        })?;
+        define(&mut linker)?;
+
+        let mut store = Store::new(&engine, ());
+        let instance = linker.instantiate(&mut store, &module)?;
+        let run = instance.get_typed_func::<(), Option<Rooted<ExternRef>>>(&mut store, "run")?;
+        {
+            let mut scope = RootScope::new(&mut store);
+            let r = run.call(&mut scope, ())?.unwrap();
+            for (i, flag) in flags.lock().unwrap().iter().enumerate() {
+                assert!(
+                    !flag.load(SeqCst),
+                    "{collector:?}: externref {i} on the Wasm stack was collected"
+                );
+            }
+            assert!(r.data(&scope)?.unwrap().is::<SetFlagOnDrop>());
+        }
+
+        // Once Wasm has returned, collections happen again.
+        store.gc(None)?;
+        for (i, flag) in flags.lock().unwrap().iter().enumerate() {
+            assert!(
+                flag.load(SeqCst),
+                "{collector:?}: later GC didn't collect externref {i}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Check that collecting garbage on another thread can't see the Wasm stack roots doesn't free them.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn gc_on_other_thread_keeps_wasm_stack_roots() -> Result<()> {
+    assert_gc_keeps_wasm_stack_roots(
+        r#"
+            (module
+                (import "" "make" (func $make (result externref)))
+                (import "" "gc" (func $gc))
+                (func (export "run") (result externref) (local externref)
+                    (local.set 0 (call $make))
+                    call $gc
+                    local.get 0
+                )
+            )
+        "#,
+        |linker| {
+            linker.func_wrap("", "gc", |mut caller: Caller<'_, ()>| {
+                std::thread::scope(|s| s.spawn(|| caller.gc(None)).join().unwrap())
+            })?;
+            Ok(())
+        },
+    )
+}
+
+/// Wasm reentered on another thread through a lent `Caller` collects garbage
+/// while the original thread's Wasm frames hold GC references.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn gc_in_wasm_reentered_on_other_thread_keeps_wasm_stack_roots() -> Result<()> {
+    assert_gc_keeps_wasm_stack_roots(
+        r#"
+            (module
+                (import "" "make" (func $make (result externref)))
+                (import "" "reenter" (func $reenter))
+                (import "" "gc" (func $gc))
+                (func (export "run") (result externref) (local externref)
+                    (local.set 0 (call $make))
+                    call $reenter
+                    local.get 0
+                )
+                (func (export "inner") (result externref) (local externref)
+                    (local.set 0 (call $make))
+                    call $gc
+                    local.get 0
+                )
+            )
+        "#,
+        |linker| {
+            linker.func_wrap("", "reenter", |mut caller: Caller<'_, ()>| {
+                std::thread::scope(|s| {
+                    s.spawn(|| -> Result<()> {
+                        let inner = caller.get_export("inner").unwrap().into_func().unwrap();
+                        let inner = inner.typed::<(), Option<Rooted<ExternRef>>>(&caller)?;
+                        inner.call(&mut caller, ())?;
+                        // Also collect from this thread after the nested call
+                        // has returned, while only the outer activation remains.
+                        caller.gc(None)
+                    })
+                    .join()
+                    .unwrap()
+                })
+            })?;
+            linker.func_wrap("", "gc", |mut caller: Caller<'_, ()>| caller.gc(None))?;
+            Ok(())
+        },
+    )
 }

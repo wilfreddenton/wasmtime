@@ -939,6 +939,9 @@ where
             .stack
             .push(TypedReg::new(result.ty, tmp_result).into());
 
+        // Save any live values before entering the inline loop for table.fill.
+        self.context.spill(self.masm)?;
+
         // Test if the result of growth is -1. If it is, then we're done.
         // Otherwise fall through to `table.fill`.
         let done = self.masm.get_label()?;
@@ -977,6 +980,9 @@ where
 
     /// Emit the `table.fill` operation.
     pub fn emit_table_fill(&mut self, table_index: TableIndex) -> Result<()> {
+        // Save any live values before entering the inline loop for table.fill.
+        self.context.spill(self.masm)?;
+
         // Put all of this opcode's arguments into registers.
         let len = self.context.pop_to_reg(self.masm, None)?;
         let init = self.context.pop_to_reg(self.masm, None)?;
@@ -1105,6 +1111,9 @@ where
     pub fn emit_table_copy(&mut self, dst_table: TableIndex, src_table: TableIndex) -> Result<()> {
         let dst_data = self.env.resolve_table_data(dst_table);
         let src_data = self.env.resolve_table_data(src_table);
+
+        // Save any live values before entering the inline loop for table.copy.
+        self.context.spill(self.masm)?;
 
         // The value stack contains `[dst, src, len]` (top is `len`).
         let len = self.context.pop_to_reg(self.masm, None)?;
@@ -1749,6 +1758,13 @@ where
 
     /// Emit a bounds check for `ptr+len` and put the native address for this
     /// wasm address into `dst`.
+    ///
+    /// If Spectre mitigations are enabled for linear memories then,
+    /// in addition to trapping, both `dst` and `len` are set to zero
+    /// if the bounds check fails. Architecturally this never happens,
+    /// since the check traps, but it prevents speculative execution
+    /// past a mispredicted bounds check from performing the bulk
+    /// operation with an out-of-bounds address or length.
     fn emit_bounds_check_and_compute_addr(
         &mut self,
         heap: &HeapData,
@@ -1758,16 +1774,17 @@ where
     ) -> Result<()> {
         let ptr_size: OperandSize = self.env.ptr_type().try_into()?;
         let idx_size: OperandSize = heap.index_type().try_into()?;
-        // Compute `dst = ptr + len` trapping on overflow. For an `i32` index
+        let end = self.context.any_gpr(self.masm)?;
+        // Compute `end = ptr + len` trapping on overflow. For an `i32` index
         // type the operands are zero-extended to 64-bit so overflow is
         // impossible.
         match idx_size {
             OperandSize::S32 => {
                 self.masm
-                    .extend(writable!(dst), ptr, Extend::<Zero>::I64Extend32.into())?;
+                    .extend(writable!(end), ptr, Extend::<Zero>::I64Extend32.into())?;
                 self.masm.add_uextend(
-                    writable!(dst),
-                    dst,
+                    writable!(end),
+                    end,
                     len,
                     OperandSize::S32,
                     OperandSize::S64,
@@ -1775,10 +1792,10 @@ where
             }
             OperandSize::S64 => {
                 self.masm
-                    .mov(writable!(dst), ptr.into(), OperandSize::S64)?;
+                    .mov(writable!(end), ptr.into(), OperandSize::S64)?;
                 self.masm.checked_uadd(
-                    writable!(dst),
-                    dst,
+                    writable!(end),
+                    end,
                     len.into(),
                     OperandSize::S64,
                     TrapCode::HEAP_OUT_OF_BOUNDS,
@@ -1788,14 +1805,13 @@ where
         }
 
         // Load the current size in bytes of the memory, and trap if
-        // `dst > size_in_bytes`.
+        // `end > size_in_bytes`.
         let size_in_bytes = self.context.any_gpr(self.masm)?;
         self.load_memory_length(&heap, size_in_bytes)?;
         assert!(ptr_size == OperandSize::S64);
-        self.masm.cmp(dst, size_in_bytes.into(), ptr_size)?;
+        self.masm.cmp(end, size_in_bytes.into(), ptr_size)?;
         self.masm
             .trapif(IntCmpKind::GtU, TrapCode::HEAP_OUT_OF_BOUNDS)?;
-        self.context.free_reg(size_in_bytes);
 
         // Compute `dst = memory_base + ptr`.
         bounds::load_heap_addr_unchecked(
@@ -1806,6 +1822,34 @@ where
             dst,
             ptr_size,
         )?;
+
+        if self.env.heap_access_spectre_mitigation() {
+            let zero = self.context.any_gpr(self.masm)?;
+            self.masm
+                .mov(writable!(zero), RegImm::i64(0), OperandSize::S64)?;
+
+            // Out of bounds: `end > size_in_bytes`.
+            self.masm.cmp(end, size_in_bytes.into(), ptr_size)?;
+            self.masm
+                .cmov(writable!(dst), zero, IntCmpKind::GtU, ptr_size)?;
+            self.masm
+                .cmov(writable!(len), zero, IntCmpKind::GtU, OperandSize::S64)?;
+
+            // For 64-bit indices the addition above may have speculatively
+            // wrapped around past its overflow trap: `end < ptr`.
+            if idx_size == OperandSize::S64 {
+                self.masm.cmp(end, ptr.into(), OperandSize::S64)?;
+                self.masm
+                    .cmov(writable!(dst), zero, IntCmpKind::LtU, ptr_size)?;
+                self.masm
+                    .cmov(writable!(len), zero, IntCmpKind::LtU, OperandSize::S64)?;
+            }
+
+            self.context.free_reg(zero);
+        }
+
+        self.context.free_reg(size_in_bytes);
+        self.context.free_reg(end);
         Ok(())
     }
 
@@ -1975,7 +2019,6 @@ where
         self.masm.cmp(tmp2, tmp1.into(), OperandSize::S32)?;
         self.masm
             .trapif(IntCmpKind::GtU, TrapCode::HEAP_OUT_OF_BOUNDS)?;
-        self.context.free_reg(tmp2);
 
         // Calculate the src pointer by loading the base of the passive segment
         // and adding in the `src` offset.
@@ -1984,23 +2027,44 @@ where
             .vmoffsets
             .runtime_data_bases()
             .at(runtime_data_index);
+        let src_raw_addr = self.context.any_gpr(self.masm)?;
         self.masm.load(
             self.masm.address_at_vmctx(data_segment_base_offset)?,
-            writable!(tmp1),
+            writable!(src_raw_addr),
             OperandSize::S64,
         )?;
         self.masm.add_uextend(
-            writable!(tmp1),
-            tmp1,
+            writable!(src_raw_addr),
+            src_raw_addr,
             src.reg,
             OperandSize::S32,
             OperandSize::S64,
         )?;
+
+        // Like `emit_bounds_check_and_compute_addr`, harden the source
+        // address and the length against speculative execution past a
+        // mispredicted bounds check, both the comparison against the
+        // segment's length and the overflow check of `src + len`.
+        if self.env.heap_access_spectre_mitigation() {
+            let zero = self.context.any_gpr(self.masm)?;
+            self.masm
+                .mov(writable!(zero), RegImm::i64(0), OperandSize::S64)?;
+            for (rhs, cc) in [(tmp1, IntCmpKind::GtU), (src.reg, IntCmpKind::LtU)] {
+                self.masm.cmp(tmp2, rhs.into(), OperandSize::S32)?;
+                self.masm
+                    .cmov(writable!(src_raw_addr), zero, cc, OperandSize::S64)?;
+                self.masm
+                    .cmov(writable!(len.reg), zero, cc, OperandSize::S64)?;
+            }
+            self.context.free_reg(zero);
+        }
+        self.context.free_reg(tmp2);
+        self.context.free_reg(tmp1);
         self.context.free_reg(src);
 
         // And finally, the final step is calling the `memory_copy` libcall.
         self.context.stack.push(TypedReg::i64(dst_raw_addr).into());
-        self.context.stack.push(TypedReg::i64(tmp1).into());
+        self.context.stack.push(TypedReg::i64(src_raw_addr).into());
         self.context.stack.push(len.into());
         let builtin = self.env.builtins.memory_copy::<M::ABI>()?;
         FnCall::emit::<M>(
@@ -2033,6 +2097,9 @@ where
         elem_index: ElemIndex,
         table_index: TableIndex,
     ) -> Result<()> {
+        // Save any live values before entering the inline loop for table.init.
+        self.context.spill(self.masm)?;
+
         let builtin_base = self.env.builtins.passive_elem_segment_base::<M::ABI>()?;
         let builtin_len = self.env.builtins.passive_elem_segment_len::<M::ABI>()?;
 

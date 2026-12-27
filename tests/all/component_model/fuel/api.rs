@@ -121,14 +121,14 @@ fn lifting_fuel_charges_when_enabled() -> Result<()> {
 }
 
 #[test]
-fn zero_sized_list_elements_preserve_native_allowance_without_fuel() -> Result<()> {
-    zero_sized_typed_list_elements_preserve_native_allowance(&config())
+fn zero_sized_list_elements_charge_native_allowance_without_fuel() -> Result<()> {
+    zero_sized_typed_list_elements_charge_native_allowance(&config())
 }
 
 #[test]
-fn zero_sized_list_elements_preserve_native_allowance_with_fuel() -> Result<()> {
+fn zero_sized_list_elements_charge_native_allowance_with_fuel() -> Result<()> {
     for price in [None, Some(0), Some(1)] {
-        zero_sized_typed_list_elements_preserve_native_allowance(
+        zero_sized_typed_list_elements_charge_native_allowance(
             config()
                 .consume_fuel(true)
                 .consume_lifting_fuel(price.map(prices)),
@@ -137,7 +137,7 @@ fn zero_sized_list_elements_preserve_native_allowance_with_fuel() -> Result<()> 
     Ok(())
 }
 
-fn zero_sized_typed_list_elements_preserve_native_allowance(config: &Config) -> Result<()> {
+fn zero_sized_typed_list_elements_charge_native_allowance(config: &Config) -> Result<()> {
     // A canonical variant tag still needs lifting despite having no native storage.
     assert_eq!(size_of::<ZeroSizedVariant>(), 0);
     assert_eq!(ZeroSizedVariant::SIZE32, 1);
@@ -182,6 +182,7 @@ fn zero_sized_typed_list_elements_preserve_native_allowance(config: &Config) -> 
         if instruction_fuel {
             store.set_fuel(10_000)?;
         }
+        store.set_hostcall_fuel(length as usize);
         let (values,) = run.call(&mut store, (length,))?;
         assert_eq!(values, vec![ZeroSizedVariant::Only; length as usize]);
         if instruction_fuel {
@@ -190,9 +191,20 @@ fn zero_sized_typed_list_elements_preserve_native_allowance(config: &Config) -> 
         }
     }
 
-    assert!(store.hostcall_fuel_enabled());
-    assert_eq!(store.hostcall_fuel(), 0);
+    store.set_hostcall_fuel(2);
+    let error = run.call(&mut store, (3,)).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<Trap>(),
+        Some(&Trap::HostcallFuelExhausted)
+    );
+
     if lifting_cost > 0 {
+        // The prior lift trap prevents component reentry on that Store.
+        let mut store = Store::new(&engine, ());
+        store.set_hostcall_fuel_enabled(false);
+        store.set_fuel(u64::MAX)?;
+        let instance = Linker::new(&engine).instantiate(&mut store, &component)?;
+        let run = instance.get_typed_func::<(u32,), (Vec<ZeroSizedVariant>,)>(&mut store, "run")?;
         store.set_fuel(empty_call_cost + 3 * lifting_cost)?;
         assert_eq!(run.call(&mut store, (3,))?.0.len(), 3);
         assert_eq!(store.get_fuel()?, 0);

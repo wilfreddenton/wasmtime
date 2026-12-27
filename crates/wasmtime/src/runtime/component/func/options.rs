@@ -582,8 +582,9 @@ impl<'a> LiftContext<'a> {
     /// `size`. Disabling the allowance also skips this multiplication.
     pub fn consume_fuel_array(&mut self, len: usize, size: usize) -> Result<()> {
         if let Some(remaining) = &mut self.hostcall_fuel {
+            // A single-case variant still takes work to lift even when Rust stores no bytes.
             *remaining = len
-                .checked_mul(size)
+                .checked_mul(size.max(1))
                 .and_then(|amount| remaining.checked_sub(amount))
                 .ok_or(Trap::HostcallFuelExhausted)?;
         }

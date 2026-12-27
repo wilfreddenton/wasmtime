@@ -1,11 +1,9 @@
 # Kontor's retained Wasmtime builds
 
-The immutable `51.0.0-kontor.1` package version belongs to the historical F1
-proof build. This release uses `51.0.0-kontor.2` for the Pulley logical-stack
-fix planned as final P1. A separate, version-only `.3` fork release is planned
-for the second proof graph, with the same fixed Pulley behavior. Both final
-graph mappings remain subject to bundle qualification. The baseline and F1
-source/version identities remain reserved. Do not reuse an identity for a
+The production fork uses `51.0.2-kontor.2` with the upstream 51.0.2 fixes,
+Kontor lifting fuel, the logical stack limit and explicit native namespaces.
+The isolation controls retain `51.0.0-kontor.2` and `51.0.0-kontor.3`.
+The baseline and F1 (`51.0.0-kontor.1`) source/version identities remain reserved. Do not reuse an identity for a
 different implementation or derive identity from a moving branch.
 
 The versioned-export macro appends the package version to Rust imports/exports.
