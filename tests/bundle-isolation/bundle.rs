@@ -108,12 +108,17 @@ fn exercise() -> Result<(u64, usize)> {
     let load = instance.get_typed_func::<u32, u32>(&mut store, "load")?;
     let error = load.call(&mut store, 65536).unwrap_err();
     assert_eq!(error.downcast_ref::<Trap>(), Some(&Trap::MemoryOutOfBounds));
+    // A trap can poison the store, so each independent trap probe needs a fresh instance.
+    let mut store = Store::new(&engine, ());
     store.set_fuel(1_000_000)?;
+    let instance = Instance::new(&mut store, &module, &[])?;
     let recurse = instance.get_typed_func::<(), ()>(&mut store, "recurse")?;
     let error = recurse.call(&mut store, ()).unwrap_err();
     assert_eq!(error.downcast_ref::<Trap>(), Some(&Trap::StackOverflow));
 
+    let mut store = Store::new(&engine, ());
     store.set_fuel(1000)?;
+    let instance = Instance::new(&mut store, &module, &[])?;
     store.fuel_async_yield_interval(Some(10))?;
     let spin = instance.get_typed_func::<(), ()>(&mut store, "spin")?;
     let (result, wakes) = complete(spin.call_async(&mut store, ()));
